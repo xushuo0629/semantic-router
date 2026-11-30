@@ -383,6 +383,35 @@ Login attempts are locked after 5 failures.`
 		Expect(updated.FileCounts.Completed).To(Equal(5))
 		Expect(updated.FileCounts.Total).To(Equal(5))
 	})
+
+	It("should include a file in the store counts as soon as it reports completed", func() {
+		vs, visErr := mgr.CreateStore(ctx, CreateStoreRequest{Name: "count-visibility-test"})
+		Expect(visErr).NotTo(HaveOccurred())
+
+		// Attach files one at a time. The moment an attachment reports
+		// completed, the store's aggregate counts must already include it;
+		// a reader must not observe a completed attachment that the
+		// aggregate still misses.
+		for i := 0; i < 3; i++ {
+			content := fmt.Sprintf("Document %d about the PTO policy update cadence.", i)
+			record, saveErr := store.Save(fmt.Sprintf("count-visibility-%d.txt", i), []byte(content), "assistants")
+			Expect(saveErr).NotTo(HaveOccurred())
+
+			vsf, attachErr := pipeline.AttachFile(vs.ID, record.ID, nil)
+			Expect(attachErr).NotTo(HaveOccurred())
+
+			Eventually(func() string {
+				s, _ := pipeline.GetFileStatus(vsf.ID)
+				return s.Status
+			}, 10*time.Second, 10*time.Millisecond).Should(Equal("completed"))
+
+			updated, getErr := mgr.GetStore(vs.ID)
+			Expect(getErr).NotTo(HaveOccurred())
+			Expect(updated.FileCounts.Completed).To(Equal(i + 1))
+			Expect(updated.FileCounts.InProgress).To(Equal(0))
+			Expect(updated.FileCounts.Total).To(Equal(i + 1))
+		}
+	})
 })
 
 // Verify deterministicEmbedder satisfies the Embedder interface.

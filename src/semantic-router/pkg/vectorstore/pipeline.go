@@ -500,14 +500,16 @@ func (p *IngestionPipeline) processJob(ctx context.Context, job IngestionJob) {
 		return
 	}
 
-	// Mark as completed.
-	p.setFileStatus(job.VectorStoreFileID, "completed", nil)
+	// Transition the aggregate counts before publishing the per-file
+	// completion, so a store read taken after observing the file as
+	// completed already includes it.
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = p.manager.UpdateFileCounts(persistCtx, job.VectorStoreID, func(fc *FileCounts) {
 		fc.InProgress--
 		fc.Completed++
 	})
+	p.setFileStatus(job.VectorStoreFileID, "completed", nil)
 }
 
 // embedChunks embeds each chunk, checking ctx before each embedding call so a
