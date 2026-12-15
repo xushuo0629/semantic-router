@@ -864,9 +864,26 @@ Each record's `route_diagnostics` explains the route:
 | `final_admission` | The backend model, context window, count or bound when available, output reserve, and verdict from final admission. Request-demand snapshots continue to show estimates at each request stage. |
 | `looper` | Executor requests that keep an execution trace, such as `escalate`: bounded attempts, token and cost accounting, timings, disposition reasons and the final attempt. |
 | `signal_deployments` | For each answered request-stage custom System One signal with [deployment failover](../../system-one/reference/configuration#decision-deployment-fallbacks), maps `systemone:<rule>` to the deployment that answered. |
+| `stage_timings` | The stages the request went through, each with its `start_ms`, in milliseconds from the record's `timestamp`, and its `duration_ms`: `memory_load`, `signals`, `decision`, `session_policy`, `selection`, `upstream` and `memory_update`. A stage the request did not go through is absent. |
+| `skipped_questions` | The recipe's request-stage System One questions (`systemone` rules) the request did not ask, by rule, with why: `not_needed` when no decision and not the session policy reads the rule, `tool_turn` when a tool turn held its decision and asked none, or `no_input` when the rule had nothing to read. |
 
 - `prepared_dispatch` is derived from content, so responses without
   `replay.detail` omit it.
+- The record's `timestamp` is taken when it is written, after routing, so the
+  routing stages start at negative offsets. `upstream` and `memory_update`
+  are added when the request ends.
+  - `upstream` runs from the request's dispatch to the end of the response,
+    a fallback's attempts included (its outcome times each one). It has
+    `first_byte_ms`, when the first response's headers came back, and on a
+    stream `first_token_ms`, both from the record's `timestamp`.
+  - `memory_load` and `memory_update` appear for sessions the session policy
+    keeps a routing memory for. Their `outcome` says how the memory was read
+    (`hit`, `miss` or `error`) and written back after the response (`stored`,
+    `newer_kept` when another Router had stored a later instruction's memory,
+    or `error`).
+  - `session_policy` runs inside `selection` for a decision in apply mode,
+    and after it in observe mode.
+  - The times come from the monotonic clock, to the microsecond.
 - `looper` excludes prompts, tool arguments, credentials and raw errors. Its
   attempt details need `replay.detail`, and any truncation is marked.
 - For a response-stage System One signal, the deployment is in the signal's
@@ -1196,13 +1213,45 @@ without `replay.detail`. A run without a name reads by its session id.
 
 #### Tool timing
 
-Each tool call in a run's `tool_calls` carries the times the Router sees: `requested_at`, when the response that asked for
+Each tool call in a run's `tool_calls` carries `timing_source: gateway` and
+the times the Router sees: `requested_at`, when the response that asked for
 the call ended, `returned_at`, when the agent's next request that carried its
 result began, and `client_ms`, the time between. That window holds the tool's
 execution, any approval the harness waited for and the harness's own time,
 and the tool calls one response asked for share it, since the gateway sees
 them leave together and their results come back together. A call whose result
 no later request carried has no `returned_at`.
+
+The vSR plugins for Claude Code and Codex report each tool call as the
+harness ran it to `POST /api/v1/observability/tool-events`
+([Tool timing in the run view](../../installation/agent-harness#tool-timing-in-the-run-view)).
+A report joins the call of the same tool call id (Claude Code's `tool_use`
+id, Codex's `call_id`) in the run's session and sets `timing_source: plugin`
+with the plugin's times: `started_at` and `ended_at`, when the tool started
+and when it ended or was refused, and `approval_requested_at`, when the
+harness put it to approval. `started_at` only ever means the tool's own start,
+so a harness that does not know it leaves it out: Codex's hooks do not say
+when an approval was answered, and a Codex call that asked for one reports no
+`started_at`. `approval_ms`, the wait from the ask to the start, is there only
+when a report has both, as Claude Code's does.
+The call's `status` becomes the plugin's, `succeeded`, `failed` or `denied`
+for a call refused before it ran: the gateway reads a result's status only
+from its error flag, which a Responses `function_call_output` does not carry
+and a refused call's result sets. The run's `tool_failures`, each call's
+`tool_failures` and the `tool_failure` marker, in the run and in Runs, count
+that status, so a denied call is no failed tool. The gateway's fields stay
+beside them, and a call no plugin reported keeps `timing_source: gateway` and
+the result's status. The run page shows a plugin's time as the tool's
+run with its approval wait apart, a call with no start as the time from its
+ask to its end, the wait included, and the gateway's window as an estimate
+marked `≈`.
+
+Replay keeps at most 5,000 reports, none older than its records' TTL, or
+seven days without one: with the file store in
+`.vllm-sr/router-tool-events.jsonl` beside the records, which a restart reads
+back, and otherwise in memory, which a configuration reload keeps and a
+restart does not. PostgreSQL, Redis, Milvus and Qdrant keep the records but
+not the reports.
 
 #### Model labels
 
